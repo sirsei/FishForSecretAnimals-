@@ -1,0 +1,1099 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local GuiService = game:GetService("GuiService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local VirtualUser = game:GetService("VirtualUser")
+local LocalPlayer = Players.LocalPlayer
+
+local MacLib = loadstring(game:HttpGet("https://raw.githubusercontent.com/sirsei/maclib/refs/heads/main/mainUI"))()
+
+-- Dipakai untuk menemukan ScreenGui milik UI ini (untuk sistem tema)
+local function GetUiContainer()
+	if gethui then return gethui() end
+	local coreGui = game:GetService("CoreGui")
+	return cloneref and cloneref(coreGui) or coreGui
+end
+
+local ExistingGuis = {}
+pcall(function()
+	for _, child in ipairs(GetUiContainer():GetChildren()) do
+		ExistingGuis[child] = true
+	end
+end)
+
+local Window = MacLib:Window({
+	Title = "Fish for Secret Animals!",
+	Subtitle = "Sei Script",
+	Size = UDim2.fromOffset(600, 400),
+	Resizable = true,
+	MinSize = Vector2.new(360, 260),
+	DragStyle = 1,
+	DisabledWindowControls = {},
+	ShowUserInfo = true,
+	Keybind = Enum.KeyCode.RightControl,
+	MinimizeKeybind = Enum.KeyCode.RightControl,
+	AcrylicBlur = true,
+})
+
+local AutoTrainingEnabled = false
+local ClickDelay = 0.02
+
+local AutoFishEnabled = false
+local FishToken = 0
+local LastRating = "-"
+
+local AutoEquipEnabled = false
+local EquipToken = 0
+local EquipInterval = 3
+
+local AutoTrainingToggle
+local AutoFishToggle
+
+local function FindRemoteByName(targetName)
+	for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+		if (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("BindableEvent")) and obj.Name == targetName then
+			return obj
+		end
+	end
+	return nil
+end
+
+local StartTrainingRemote = FindRemoteByName("StartTraining")
+local DoubleRepRemote = FindRemoteByName("DoubleRep")
+
+local function FireGameAction(actionName)
+	local remote = actionName == "StartTraining" and StartTrainingRemote or DoubleRepRemote
+	if not remote then
+		remote = FindRemoteByName(actionName)
+		if actionName == "StartTraining" then
+			StartTrainingRemote = remote
+		else
+			DoubleRepRemote = remote
+		end
+	end
+
+	if remote then
+		if remote:IsA("RemoteEvent") then
+			pcall(function()
+				remote:FireServer()
+			end)
+			return true
+		elseif remote:IsA("RemoteFunction") then
+			pcall(function()
+				remote:InvokeServer()
+			end)
+			return true
+		elseif remote:IsA("BindableEvent") then
+			pcall(function()
+				remote:Fire()
+			end)
+			return true
+		end
+	end
+	return false
+end
+
+local function GetTrainingTarget()
+	local map = workspace:FindFirstChild("Map")
+	local gym = map and map:FindFirstChild("Gym")
+	if not gym then return nil end
+
+	local plotIndex = LocalPlayer:GetAttribute("PlotIndex")
+	if plotIndex then
+		local plotBar = gym:FindFirstChild("PullUpBar_" .. tostring(plotIndex))
+		if plotBar then
+			return plotBar
+		end
+	end
+
+	return gym:FindFirstChild("PullUpBar_2")
+end
+
+local function GetTargetCFrame(target)
+	if not target then return nil end
+	if target:IsA("Model") then
+		local ok, cf = pcall(function()
+			return target:GetPivot()
+		end)
+		if ok and cf then return cf end
+		if target.PrimaryPart then
+			return target.PrimaryPart.CFrame
+		end
+		local part = target:FindFirstChildWhichIsA("BasePart", true)
+		return part and part.CFrame or nil
+	elseif target:IsA("BasePart") then
+		return target.CFrame
+	else
+		local part = target:FindFirstChildWhichIsA("BasePart", true)
+		return part and part.CFrame or nil
+	end
+end
+
+local function MoveCharacter(destCF)
+	local character = LocalPlayer.Character
+	if not character then return false end
+
+	pcall(function()
+		character:PivotTo(destCF)
+	end)
+
+	local rootPart = character:FindFirstChild("HumanoidRootPart")
+	if rootPart then
+		pcall(function()
+			rootPart.AssemblyLinearVelocity = Vector3.zero
+			rootPart.AssemblyAngularVelocity = Vector3.zero
+			rootPart.CFrame = destCF
+		end)
+	end
+
+	return true
+end
+
+local function TeleportToTrainingTarget()
+	local targetCF = GetTargetCFrame(GetTrainingTarget())
+	if not targetCF then return false end
+
+	if not MoveCharacter(targetCF * CFrame.new(0, 2.5, 0)) then return false end
+
+	task.delay(0.15, function()
+		if AutoTrainingEnabled then
+			FireGameAction("StartTraining")
+		end
+	end)
+
+	return true
+end
+
+-- ===================== FISHING =====================
+
+local GameConfig
+pcall(function()
+	GameConfig = require(ReplicatedStorage.Shared.Config)
+end)
+
+local function GetLedgeTarget()
+	local map = workspace:FindFirstChild("Map")
+	local spawnFolder = map and map:FindFirstChild("Spawn")
+	local ledge = spawnFolder and spawnFolder:FindFirstChild("LaunchLedge")
+	if not ledge then return nil end
+	return ledge:GetChildren()[49]
+end
+
+-- Cast hanya mulai kalau karakter berada di zona cast milik game.
+-- Kalau posisi part di luar zona, posisinya digeser masuk ke zona.
+local function GetFishingPosition()
+	local target = GetLedgeTarget()
+	local cf = GetTargetCFrame(target)
+	if not cf then return nil end
+
+	local pos = cf.Position
+	local topY = pos.Y
+	if target:IsA("BasePart") then
+		topY = pos.Y + target.Size.Y / 2
+	end
+
+	local x, z = pos.X, pos.Z
+	if GameConfig then
+		pcall(function()
+			local z0 = math.min(GameConfig.CastZ0, GameConfig.CastZ1)
+			local z1 = math.max(GameConfig.CastZ0, GameConfig.CastZ1)
+			x = math.clamp(pos.X, GameConfig.CastLineX + 1, GameConfig.LedgeX - 1)
+			z = math.clamp(pos.Z, z0 + 1, z1 - 1)
+		end)
+	end
+
+	return Vector3.new(x, topY + 3, z)
+end
+
+local function TeleportToLedge()
+	local pos = GetFishingPosition()
+	if not pos then return false end
+	-- menghadap ke air (+X), sama seperti game
+	return MoveCharacter(CFrame.lookAt(pos, pos + Vector3.new(1, 0, 0)))
+end
+
+-- Setelah satu lemparan, game baru melempar lagi kalau karakter keluar zona dulu
+local function StepOutOfCastZone()
+	local pos = GetFishingPosition()
+	if not pos then return false end
+
+	local outX = pos.X - 15
+	if GameConfig and GameConfig.CastLineX then
+		outX = GameConfig.CastLineX - 4
+	end
+
+	local outPos = Vector3.new(outX, pos.Y, pos.Z)
+	return MoveCharacter(CFrame.lookAt(outPos, outPos - Vector3.new(1, 0, 0)))
+end
+
+local function GetCastGui()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	return playerGui and playerGui:FindFirstChild("CastGui")
+end
+
+local function IsFrameVisible(name)
+	local gui = GetCastGui()
+	local frame = gui and gui:FindFirstChild(name)
+	return frame ~= nil and frame.Visible
+end
+
+local function IsCasting()
+	local character = LocalPlayer.Character
+	if character and character:GetAttribute("Casting") then return true end
+
+	local camera = workspace.CurrentCamera
+	if camera and camera.CameraType == Enum.CameraType.Scriptable then return true end
+
+	return IsFrameVisible("Aim") or IsFrameVisible("Slots") or IsFrameVisible("Reveal")
+end
+
+local function StartAutoFish()
+	FishToken += 1
+	local token = FishToken
+
+	local function active()
+		return AutoFishEnabled and token == FishToken
+	end
+
+	task.spawn(function()
+		local idleSince = 0
+
+		while active() do
+			if IsCasting() then
+				idleSince = nil
+			else
+				idleSince = idleSince or os.clock()
+
+				if os.clock() - idleSince >= 1 then
+					StepOutOfCastZone()
+					task.wait(0.4)
+
+					if active() and not IsCasting() then
+						TeleportToLedge()
+
+						local started = os.clock()
+						while active() and not IsCasting() and os.clock() - started < 4 do
+							task.wait(0.1)
+						end
+					end
+
+					idleSince = nil
+				end
+			end
+
+			task.wait(0.2)
+		end
+	end)
+end
+
+-- Game menerima Space atau klik sebagai "tap" saat aim, slot, dan kartu hasil.
+-- Keduanya dikirim, karena Space bisa diabaikan akibat dipakai juga untuk lompat.
+local LastTap = 0
+
+-- Cari titik di layar yang tidak menimpa tombol milik game
+local function GetSafeClickPoint()
+	local camera = workspace.CurrentCamera
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not camera or not playerGui then return nil end
+
+	local view = camera.ViewportSize
+	local inset = GuiService:GetGuiInset()
+
+	for _, scale in ipairs({ Vector2.new(0.75, 0.45), Vector2.new(0.25, 0.45), Vector2.new(0.65, 0.25) }) do
+		local x, y = view.X * scale.X, view.Y * scale.Y
+		local blocked = false
+
+		for _, obj in ipairs(playerGui:GetGuiObjectsAtPosition(x, y - inset.Y)) do
+			if obj:IsA("GuiButton") then
+				blocked = true
+				break
+			end
+		end
+
+		if not blocked then
+			return x, y
+		end
+	end
+
+	return nil
+end
+
+local function Tap()
+	LastTap = os.clock()
+
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+	end)
+
+	local x, y
+	pcall(function()
+		x, y = GetSafeClickPoint()
+		if x then
+			VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+		end
+	end)
+
+	task.delay(0.05, function()
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+		end)
+		if x then
+			pcall(function()
+				VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+			end)
+		end
+	end)
+end
+
+local function IsContinueShown(reveal)
+	for _, obj in ipairs(reveal:GetDescendants()) do
+		if obj:IsA("TextLabel") and obj.Visible and string.find(string.lower(obj.Text), "continue", 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local LastMarkerY = math.huge
+local CardSince = nil
+
+local FishingConnection = RunService.Heartbeat:Connect(function()
+	local gui = GetCastGui()
+	if not gui then return end
+
+	local now = os.clock()
+
+	-- 1) Perfect throw
+	local aim = gui:FindFirstChild("Aim")
+	local body = aim and aim:FindFirstChild("Body")
+
+	if body then
+		local rating = body:FindFirstChild("Rating")
+		if aim.Visible and rating and rating.Visible then
+			LastRating = rating.Text
+		end
+	end
+
+	local marker = body and body:FindFirstChild("Marker")
+	local zone = body and body:FindFirstChild("PerfectGlow")
+	local tapText = body and body:FindFirstChild("Tap")
+
+	if marker and zone and tapText and aim.Visible and tapText.Visible then
+		local markerY = marker.Position.Y.Offset
+		-- batas bawah zona perfect, dalam satuan yang sama dengan marker
+		local perfectY = zone.Size.Y.Offset - 20
+		-- Y makin kecil = marker makin tinggi
+		local rising = markerY <= LastMarkerY
+		LastMarkerY = markerY
+
+		-- 9 = posisi paling atas (power penuh)
+		if rising and (markerY < perfectY or markerY <= 9) and now - LastTap > 0.5 then
+			Tap()
+		end
+	else
+		LastMarkerY = math.huge
+	end
+
+	if not AutoFishEnabled then return end
+
+	-- 2) Stop slot Secret Cast
+	local slots = gui:FindFirstChild("Slots")
+	local machine = slots and slots:FindFirstChild("Machine")
+	local slotTap = machine and machine:FindFirstChild("Tap")
+	if slots and slots.Visible and slotTap and slotTap.Visible and now - LastTap > 0.7 then
+		Tap()
+	end
+
+	-- 3) Tutup kartu hasil tangkapan
+	local reveal = gui:FindFirstChild("Reveal")
+	if reveal and reveal.Visible and IsContinueShown(reveal) then
+		CardSince = CardSince or now
+		if now - CardSince > 1 and now - LastTap > 0.8 then
+			Tap()
+		end
+	else
+		CardSince = nil
+	end
+end)
+
+-- ===================== TRAINING =====================
+
+local function ClickGuiButton(btn)
+	if not btn or not btn:IsA("GuiButton") then return end
+
+	if type(firesignal) == "function" then
+		pcall(firesignal, btn.MouseButton1Down)
+		pcall(firesignal, btn.MouseButton1Click)
+		pcall(firesignal, btn.Activated)
+		pcall(firesignal, btn.MouseButton1Up)
+	end
+
+	local pos = btn.AbsolutePosition
+	local size = btn.AbsoluteSize
+	local inset = GuiService:GetGuiInset()
+	local cx = pos.X + (size.X * 0.5)
+	local cy = pos.Y + (size.Y * 0.5) + inset.Y
+
+	pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
+		VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
+	end)
+end
+
+local function GetDoubleButton()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then return nil end
+
+	local trainingGui = playerGui:FindFirstChild("TrainingGui")
+	if not trainingGui then return nil end
+
+	return trainingGui:FindFirstChild("Double")
+end
+
+task.spawn(function()
+	while task.wait(ClickDelay) do
+		if not AutoTrainingEnabled then continue end
+
+		local character = LocalPlayer.Character
+		local isTraining = character and character:GetAttribute("Training") == true
+
+		if not isTraining then
+			FireGameAction("StartTraining")
+		end
+
+		if LocalPlayer:GetAttribute("DoubleRep") == true then
+			FireGameAction("DoubleRep")
+		end
+
+		local doubleBtn = GetDoubleButton()
+		if doubleBtn and doubleBtn.Visible then
+			ClickGuiButton(doubleBtn)
+		end
+	end
+end)
+
+-- ===================== EQUIP BEST =====================
+
+local function EquipBest()
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local event = remotes and remotes:FindFirstChild("FillPen")
+	if not event then return false end
+
+	return (pcall(function()
+		event:FireServer()
+	end))
+end
+
+local function StartAutoEquip()
+	EquipToken += 1
+	local token = EquipToken
+
+	task.spawn(function()
+		while AutoEquipEnabled and token == EquipToken do
+			EquipBest()
+			task.wait(EquipInterval)
+		end
+	end)
+end
+
+-- ===================== TELEPORT =====================
+
+local TeleportSpots = {
+	{ Name = "Rods", Path = { "Map", "Stands", "Shop", "Circle" } },
+	{ Name = "Sell", Path = { "Map", "Stands", "Sell", "Circle" } },
+	{ Name = "Fusion", Path = { "Map", "Stands", "FusionMachine", "PromptSpot" } },
+}
+
+local function ResolvePath(path)
+	local obj = workspace
+	for _, name in ipairs(path) do
+		obj = obj:FindFirstChild(name)
+		if not obj then return nil end
+	end
+	return obj
+end
+
+-- Posisi berdiri tepat di atas target, apa pun rotasinya
+local function GetStandPosition(target)
+	if target:IsA("Attachment") then
+		return target.WorldPosition + Vector3.new(0, 3, 0)
+	end
+
+	local cf, size
+	if target:IsA("BasePart") then
+		cf, size = target.CFrame, target.Size
+	elseif target:IsA("Model") then
+		cf, size = target:GetBoundingBox()
+	else
+		local part = target:FindFirstChildWhichIsA("BasePart", true)
+		if not part then return nil end
+		cf, size = part.CFrame, part.Size
+	end
+
+	local halfHeight = (math.abs(cf.RightVector.Y) * size.X
+		+ math.abs(cf.UpVector.Y) * size.Y
+		+ math.abs(cf.LookVector.Y) * size.Z) / 2
+
+	return cf.Position + Vector3.new(0, halfHeight + 3, 0)
+end
+
+-- Matikan auto yang bergantung posisi supaya karakter tidak ditarik balik
+local function StopPositionAutos()
+	if AutoFishEnabled then
+		AutoFishEnabled = false
+		FishToken += 1
+		pcall(function()
+			AutoFishToggle:UpdateState(false)
+		end)
+	end
+
+	if AutoTrainingEnabled then
+		AutoTrainingEnabled = false
+		pcall(function()
+			AutoTrainingToggle:UpdateState(false)
+		end)
+	end
+end
+
+local function TeleportToSpot(spot)
+	local target = ResolvePath(spot.Path)
+	local pos = target and GetStandPosition(target)
+	if not pos then return false end
+
+	StopPositionAutos()
+	return MoveCharacter(CFrame.new(pos))
+end
+
+-- ===================== ANTI IDLE =====================
+
+-- Selalu aktif: mencegah kick karena diam terlalu lama
+local AntiIdleConnection = LocalPlayer.Idled:Connect(function()
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end)
+end)
+
+-- ===================== BLOKIR POPUP =====================
+
+-- Selalu aktif: popup "pen penuh" langsung disembunyikan supaya autofarm tidak terganggu
+local PopupConnections = {}
+local BlockedPopups = setmetatable({}, { __mode = "k" })
+
+local function BlockPenFull(obj)
+	if obj.Name ~= "Holder" or not obj:IsA("GuiObject") then return end
+	if not obj.Parent or obj.Parent.Name ~= "PenFull" then return end
+	if BlockedPopups[obj] then return end
+	BlockedPopups[obj] = true
+
+	local function hide()
+		if obj.Visible then
+			obj.Visible = false
+		end
+	end
+
+	table.insert(PopupConnections, obj:GetPropertyChangedSignal("Visible"):Connect(hide))
+	hide()
+end
+
+task.spawn(function()
+	local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+	-- menangkap popup yang dibuat ulang, misalnya setelah respawn
+	table.insert(PopupConnections, playerGui.DescendantAdded:Connect(BlockPenFull))
+
+	for _, obj in ipairs(playerGui:GetDescendants()) do
+		BlockPenFull(obj)
+	end
+end)
+
+-- ===================== TEMA =====================
+
+local function rgb(r, g, b)
+	return Color3.fromRGB(r, g, b)
+end
+
+local ThemeNames = { "Ocean Abyss", "Sakura Bloom", "Neon Cyber", "Sunset Lava", "Royal Galaxy" }
+
+local Themes = {
+	["Ocean Abyss"] = {
+		bg1 = rgb(8, 52, 82), bg2 = rgb(6, 28, 50), bg3 = rgb(3, 12, 26),
+		accent = rgb(0, 214, 255), accent2 = rgb(64, 255, 196),
+		text = rgb(225, 246, 255), muted = rgb(74, 104, 124),
+	},
+	["Sakura Bloom"] = {
+		bg1 = rgb(90, 34, 68), bg2 = rgb(52, 20, 42), bg3 = rgb(26, 10, 24),
+		accent = rgb(255, 112, 176), accent2 = rgb(255, 200, 226),
+		text = rgb(255, 236, 245), muted = rgb(122, 84, 106),
+	},
+	["Neon Cyber"] = {
+		bg1 = rgb(44, 10, 70), bg2 = rgb(16, 10, 36), bg3 = rgb(4, 4, 14),
+		accent = rgb(0, 255, 238), accent2 = rgb(255, 46, 196),
+		text = rgb(235, 240, 255), muted = rgb(84, 76, 120),
+	},
+	["Sunset Lava"] = {
+		bg1 = rgb(104, 40, 8), bg2 = rgb(56, 16, 12), bg3 = rgb(22, 6, 8),
+		accent = rgb(255, 122, 36), accent2 = rgb(255, 216, 82),
+		text = rgb(255, 240, 228), muted = rgb(122, 88, 74),
+	},
+	["Royal Galaxy"] = {
+		bg1 = rgb(60, 28, 108), bg2 = rgb(24, 16, 60), bg3 = rgb(8, 6, 24),
+		accent = rgb(172, 122, 255), accent2 = rgb(255, 210, 100),
+		text = rgb(240, 234, 255), muted = rgb(92, 82, 128),
+	},
+}
+
+local CurrentTheme = Themes[ThemeNames[1]]
+local ThemedObjects = {}
+local BorderGradients = {}
+local TitleGradients = {}
+
+local function GlowSequence(theme)
+	return ColorSequence.new({
+		ColorSequenceKeypoint.new(0, theme.accent),
+		ColorSequenceKeypoint.new(0.5, theme.accent2),
+		ColorSequenceKeypoint.new(1, theme.accent),
+	})
+end
+
+local function AddGradient(parent)
+	local gradient = Instance.new("UIGradient")
+	gradient.Name = "ThemeGradient"
+	gradient.Parent = parent
+	return gradient
+end
+
+local function IsColor(color, r, g, b)
+	return color == Color3.fromRGB(r, g, b)
+end
+
+-- Tentukan peran warna tiap objek dari warna aslinya, lalu cat sesuai tema
+local function StyleObject(obj)
+	if ThemedObjects[obj] or obj.Name == "ThemeGradient" then return end
+
+	local painters = {}
+	local function paint(fn)
+		table.insert(painters, fn)
+	end
+
+	local name = obj.Name
+	local parent = obj.Parent
+
+	if obj:IsA("UIStroke") then
+		if name == "BaseUIStroke" and parent and parent.Name == "Base" then
+			obj.Thickness = 1.6
+			obj.Transparency = 0.1
+			obj.Color = Color3.new(1, 1, 1)
+			local gradient = AddGradient(obj)
+			table.insert(BorderGradients, gradient)
+			paint(function(theme)
+				gradient.Color = GlowSequence(theme)
+			end)
+		elseif IsColor(obj.Color, 255, 255, 255) then
+			if name == "SectionUIStroke" then
+				obj.Transparency = 0.65
+			end
+			paint(function(theme)
+				obj.Color = theme.accent
+			end)
+		end
+	elseif obj:IsA("GuiObject") then
+		local background = obj.BackgroundColor3
+
+		if name == "Base" then
+			obj.BackgroundColor3 = Color3.new(1, 1, 1)
+			local gradient = AddGradient(obj)
+			gradient.Rotation = 40
+			paint(function(theme)
+				gradient.Color = ColorSequence.new({
+					ColorSequenceKeypoint.new(0, theme.bg1),
+					ColorSequenceKeypoint.new(0.5, theme.bg2),
+					ColorSequenceKeypoint.new(1, theme.bg3),
+				})
+			end)
+		elseif IsColor(background, 15, 15, 15) or IsColor(background, 25, 25, 25) then
+			paint(function(theme)
+				obj.BackgroundColor3 = theme.bg2
+			end)
+		elseif IsColor(background, 255, 255, 255) then
+			if name == "Section" and obj:FindFirstChild("SectionUIStroke") then
+				obj.BackgroundTransparency = 0.93
+			elseif name == "Divider" and obj.BackgroundTransparency < 1 then
+				obj.BackgroundTransparency = 0.7
+			end
+			paint(function(theme)
+				obj.BackgroundColor3 = theme.accent
+			end)
+		end
+
+		if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+			if name == "Title" and parent and parent.Name == "TitleFrame" then
+				obj.TextSize = 14
+				obj.TextTransparency = 0
+				obj.TextColor3 = Color3.new(1, 1, 1)
+				local gradient = AddGradient(obj)
+				table.insert(TitleGradients, gradient)
+				paint(function(theme)
+					gradient.Color = GlowSequence(theme)
+				end)
+			elseif name == "HeaderText" or name == "NotificationTitle" then
+				obj.TextTransparency = 0
+				paint(function(theme)
+					obj.TextColor3 = theme.accent
+				end)
+			elseif name == "Subtitle" then
+				obj.TextTransparency = 0.25
+				paint(function(theme)
+					obj.TextColor3 = theme.accent2
+				end)
+			elseif IsColor(obj.TextColor3, 255, 255, 255) or IsColor(obj.TextColor3, 200, 200, 200) then
+				if name == "ToggleName" or name == "SliderName" or name == "KeybindName" or name == "LabelText" then
+					obj.TextTransparency = 0.2
+				end
+				paint(function(theme)
+					obj.TextColor3 = theme.text
+				end)
+			end
+		elseif obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+			local head = obj:FindFirstChild("TogglerHead")
+
+			if head then
+				-- warna toggle mengikuti posisi tombol: redup = mati, terang = nyala
+				local function paintToggle()
+					local alpha = math.clamp((head.Position.X.Scale - 0.5) * 2, 0, 1)
+					obj.ImageColor3 = CurrentTheme.muted:Lerp(CurrentTheme.accent, alpha)
+				end
+				head:GetPropertyChangedSignal("Position"):Connect(paintToggle)
+				paint(paintToggle)
+			elseif name == "SliderBar" then
+				paint(function(theme)
+					obj.ImageColor3 = theme.accent2
+				end)
+			elseif name == "SliderHead" or name == "TabImage" or name == "ButtonImage" or name == "GlobalSettingsButton" then
+				paint(function(theme)
+					obj.ImageColor3 = theme.accent
+				end)
+			end
+		end
+	end
+
+	if #painters == 0 then return end
+
+	local function apply(theme)
+		for _, fn in ipairs(painters) do
+			fn(theme)
+		end
+	end
+
+	ThemedObjects[obj] = apply
+	obj.Destroying:Connect(function()
+		ThemedObjects[obj] = nil
+	end)
+	apply(CurrentTheme)
+end
+
+local function ApplyTheme(themeName)
+	local theme = Themes[themeName]
+	if not theme then return end
+
+	CurrentTheme = theme
+	for _, apply in pairs(ThemedObjects) do
+		pcall(apply, theme)
+	end
+end
+
+local ThemeConnections = {}
+
+pcall(function()
+	for _, child in ipairs(GetUiContainer():GetChildren()) do
+		if not ExistingGuis[child] and child:IsA("ScreenGui") and child:FindFirstChild("Base") then
+			table.insert(ThemeConnections, child.DescendantAdded:Connect(function(obj)
+				task.defer(pcall, StyleObject, obj)
+			end))
+
+			for _, obj in ipairs(child:GetDescendants()) do
+				pcall(StyleObject, obj)
+			end
+		end
+	end
+end)
+
+-- Animasi garis tepi berputar dan kilau pada judul
+table.insert(ThemeConnections, RunService.RenderStepped:Connect(function()
+	local t = os.clock()
+	for _, gradient in ipairs(BorderGradients) do
+		gradient.Rotation = (t * 60) % 360
+	end
+	for _, gradient in ipairs(TitleGradients) do
+		gradient.Offset = Vector2.new(math.sin(t * 1.5) * 0.5, 0)
+	end
+end))
+
+-- ===================== UI =====================
+
+local TabGroup = Window:TabGroup()
+
+local Tabs = {
+	Main = TabGroup:Tab({
+		Name = "Main",
+		Image = "rbxassetid://10723407389",
+	}),
+	Misc = TabGroup:Tab({
+		Name = "Misc",
+		Image = "rbxassetid://10734950309",
+	}),
+}
+
+local MainLeft = Tabs.Main:Section({ Side = "Left" })
+local MainRight = Tabs.Main:Section({ Side = "Right" })
+
+MainLeft:Header({
+	Text = "Fishing"
+})
+
+AutoFishToggle = MainLeft:Toggle({
+	Name = "Auto Fish",
+	Default = false,
+	Callback = function(state)
+		AutoFishEnabled = state
+
+		if state then
+			-- training memblokir cast, jadi dimatikan dulu
+			if AutoTrainingEnabled then
+				AutoTrainingEnabled = false
+				pcall(function()
+					AutoTrainingToggle:UpdateState(false)
+				end)
+			end
+			StartAutoFish()
+		else
+			FishToken += 1
+		end
+
+		local description = "Auto Fish dimatikan."
+		if state then
+			description = GetLedgeTarget() and "Auto Fish aktif." or "LaunchLedge [49] tidak ditemukan."
+		end
+
+		Window:Notify({
+			Title = "Auto Fish",
+			Description = description,
+			Lifetime = 3
+		})
+	end,
+}, "AutoFish")
+
+MainLeft:Button({
+	Name = "TP to LaunchLedge",
+	Callback = function()
+		local tpOk = TeleportToLedge()
+		Window:Notify({
+			Title = "Teleport",
+			Description = tpOk and "Berhasil TP ke LaunchLedge." or "LaunchLedge [49] tidak ditemukan.",
+			Lifetime = 3
+		})
+	end,
+})
+
+MainLeft:Header({
+	Text = "Training"
+})
+
+AutoTrainingToggle = MainLeft:Toggle({
+	Name = "Auto Training",
+	Default = false,
+	Callback = function(state)
+		AutoTrainingEnabled = state
+		if state then
+			if AutoFishEnabled then
+				AutoFishEnabled = false
+				FishToken += 1
+				pcall(function()
+					AutoFishToggle:UpdateState(false)
+				end)
+			end
+
+			task.spawn(function()
+				local tpOk = TeleportToTrainingTarget()
+				Window:Notify({
+					Title = "Auto Training",
+					Description = tpOk and "TP ke PullUpBar & Auto Training aktif." or "PullUpBar tidak ditemukan, loop tetap jalan.",
+					Lifetime = 3
+				})
+			end)
+		else
+			Window:Notify({
+				Title = "Auto Training",
+				Description = "Auto Training dimatikan.",
+				Lifetime = 3
+			})
+		end
+	end,
+}, "AutoTraining")
+
+MainLeft:Button({
+	Name = "TP to PullUpBar",
+	Callback = function()
+		local tpOk = TeleportToTrainingTarget()
+		Window:Notify({
+			Title = "Teleport",
+			Description = tpOk and "Berhasil TP ke PullUpBar." or "PullUpBar tidak ditemukan.",
+			Lifetime = 3
+		})
+	end,
+})
+
+MainLeft:Slider({
+	Name = "Loop Delay",
+	Default = 0.02,
+	Minimum = 0.01,
+	Maximum = 1.00,
+	Precision = 2,
+	Suffix = "s",
+	Callback = function(value)
+		ClickDelay = value
+	end,
+}, "AutoTrainingDelay")
+
+MainRight:Header({
+	Text = "Pen"
+})
+
+MainRight:Toggle({
+	Name = "Auto Equip Best",
+	Default = false,
+	Callback = function(state)
+		AutoEquipEnabled = state
+
+		if state then
+			StartAutoEquip()
+		else
+			EquipToken += 1
+		end
+
+		Window:Notify({
+			Title = "Auto Equip Best",
+			Description = state and "Auto Equip Best aktif." or "Auto Equip Best dimatikan.",
+			Lifetime = 3
+		})
+	end,
+}, "AutoEquipBest")
+
+MainRight:Header({
+	Text = "Teleport"
+})
+
+for _, spot in ipairs(TeleportSpots) do
+	MainRight:Button({
+		Name = "TP to " .. spot.Name,
+		Callback = function()
+			local tpOk = TeleportToSpot(spot)
+			Window:Notify({
+				Title = "Teleport",
+				Description = tpOk and ("Berhasil TP ke " .. spot.Name .. ".") or (spot.Name .. " tidak ditemukan."),
+				Lifetime = 3
+			})
+		end,
+	})
+end
+
+MainRight:Header({
+	Text = "Status"
+})
+
+local FishStatusLabel = MainRight:Label({
+	Text = "Fishing: Menunggu..."
+})
+
+local RepStatusLabel = MainRight:Label({
+	Text = "DoubleRep: false | Training: false"
+})
+
+task.spawn(function()
+	while task.wait(0.5) do
+		FishStatusLabel:UpdateName("Casting: " .. tostring(IsCasting()) .. " | Lemparan: " .. LastRating)
+
+		local char = LocalPlayer.Character
+		local isTraining = char and (char:GetAttribute("Training") == true) or false
+		local isDouble = (LocalPlayer:GetAttribute("DoubleRep") == true)
+		RepStatusLabel:UpdateName("DoubleRep: " .. tostring(isDouble) .. " | Training: " .. tostring(isTraining))
+	end
+end)
+
+local MiscLeft = Tabs.Misc:Section({ Side = "Left" })
+
+MiscLeft:Header({
+	Text = "Menu"
+})
+
+MiscLeft:Keybind({
+	Name = "Minimize Keybind",
+	Default = Enum.KeyCode.RightControl,
+	-- klik mouse dan tombol gerak/lompat tidak boleh dipakai
+	Blacklist = {
+		Enum.UserInputType.MouseButton1,
+		Enum.UserInputType.MouseButton2,
+		Enum.KeyCode.Space,
+		Enum.KeyCode.W,
+		Enum.KeyCode.A,
+		Enum.KeyCode.S,
+		Enum.KeyCode.D,
+	},
+	onBinded = function(key)
+		if typeof(key) ~= "EnumItem" or key.EnumType ~= Enum.KeyCode then return end
+
+		task.spawn(function()
+			-- tunggu tombol dilepas supaya menu tidak langsung ter-minimize
+			while UserInputService:IsKeyDown(key) do
+				task.wait()
+			end
+			task.wait(0.1)
+
+			Window:SetKeybind(key)
+			Window:SetMinimizeKeybind(key)
+			Window:Notify({
+				Title = "Minimize Keybind",
+				Description = "Tombol minimize diganti ke " .. key.Name .. ".",
+				Lifetime = 3
+			})
+		end)
+	end,
+}, "MinimizeKeybind")
+
+local MiscRight = Tabs.Misc:Section({ Side = "Right" })
+
+MiscRight:Header({
+	Text = "Tema"
+})
+
+MiscRight:Dropdown({
+	Name = "Pilih Tema",
+	Search = false,
+	Multi = false,
+	Required = true,
+	Options = ThemeNames,
+	Default = ThemeNames[1],
+	Callback = function(themeName)
+		ApplyTheme(themeName)
+	end,
+}, "UiTheme")
+
+Window.onUnloaded(function()
+	AutoTrainingEnabled = false
+	AutoFishEnabled = false
+	AutoEquipEnabled = false
+	FishToken += 1
+	EquipToken += 1
+	FishingConnection:Disconnect()
+	AntiIdleConnection:Disconnect()
+	for _, connection in ipairs(PopupConnections) do
+		connection:Disconnect()
+	end
+	for _, connection in ipairs(ThemeConnections) do
+		connection:Disconnect()
+	end
+end)
+
+Tabs.Main:Select()
