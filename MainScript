@@ -24,8 +24,8 @@ pcall(function()
 end)
 
 local Window = MacLib:Window({
-	Title = "Fish for Secret Animal",
-	Subtitle = "Sei Studio",
+	Title = "Fish for Secret Animals!",
+	Subtitle = "Sei Scripts",
 	Size = UDim2.fromOffset(600, 400),
 	Resizable = true,
 	MinSize = Vector2.new(360, 260),
@@ -1329,11 +1329,11 @@ MiscLeft:Keybind({
 local MiscRight = Tabs.Misc:Section({ Side = "Right" })
 
 MiscRight:Header({
-	Text = "Tema"
+	Text = "Theme"
 })
 
 MiscRight:Dropdown({
-	Name = "Pilih Tema",
+	Name = "Choose a Theme",
 	Search = false,
 	Multi = false,
 	Required = true,
