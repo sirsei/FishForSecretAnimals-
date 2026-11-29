@@ -24,8 +24,8 @@ pcall(function()
 end)
 
 local Window = MacLib:Window({
-	Title = "Fish for Secret Animals!",
-	Subtitle = "Sei Script",
+	Title = "Fish for Secret Animal",
+	Subtitle = "Sei Studio",
 	Size = UDim2.fromOffset(600, 400),
 	Resizable = true,
 	MinSize = Vector2.new(360, 260),
@@ -43,6 +43,8 @@ local ClickDelay = 0.02
 local AutoFishEnabled = false
 local FishToken = 0
 local LastRating = "-"
+
+local AutoCloseEnabled = true
 
 local AutoEquipEnabled = false
 local EquipToken = 0
@@ -576,6 +578,63 @@ local AntiIdleConnection = LocalPlayer.Idled:Connect(function()
 	end)
 end)
 
+-- ===================== SIMPAN OTOMATIS SAAT PEN PENUH =====================
+
+local ScriptRunning = true
+
+-- Sama dengan pengecekan di module Pens
+local function IsPenFull()
+	local slots = LocalPlayer:GetAttribute("PenSlots")
+	return slots ~= nil and slots <= (LocalPlayer:GetAttribute("PenCount") or 0)
+end
+
+local function GetCarriedBeast()
+	local character = LocalPlayer.Character
+	if not character then return nil end
+
+	for _, child in ipairs(character:GetChildren()) do
+		if child:IsA("Tool") and child:GetAttribute("BeastId") then
+			return child
+		end
+	end
+
+	return nil
+end
+
+-- Setara menekan tombol "Put in ..." pada popup PenFull
+local function StoreCarriedBeast()
+	local tool = GetCarriedBeast()
+	if not tool or not IsPenFull() then return end
+
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local event = remotes and remotes:FindFirstChild("StoreBeast")
+
+	if event and event:IsA("RemoteEvent") then
+		pcall(function()
+			event:FireServer(tool:GetAttribute("BeastId"))
+		end)
+		task.wait(1)
+	end
+
+	-- cadangan: kalau hewan masih dipegang, masukkan kembali ke Backpack
+	if GetCarriedBeast() == tool then
+		local humanoid = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			humanoid:UnequipTools()
+		end
+	end
+end
+
+-- Hanya saat Auto Fish aktif, supaya hewan tetap bisa dipegang saat bermain manual
+task.spawn(function()
+	while ScriptRunning do
+		if AutoFishEnabled then
+			pcall(StoreCarriedBeast)
+		end
+		task.wait(0.5)
+	end
+end)
+
 -- ===================== BLOKIR POPUP =====================
 
 -- Selalu aktif: popup "pen penuh" langsung disembunyikan supaya autofarm tidak terganggu
@@ -606,6 +665,203 @@ task.spawn(function()
 
 	for _, obj in ipairs(playerGui:GetDescendants()) do
 		BlockPenFull(obj)
+	end
+end)
+
+-- ===================== AUTO CLOSE POPUP =====================
+
+-- Menutup popup apa pun lewat tombol X / Close / No thanks selama autofarm berjalan.
+-- Tombol pembelian dan upgrade tidak pernah ditekan.
+local CloseTexts = {
+	["x"] = true, ["×"] = true, ["✕"] = true, ["✖"] = true,
+	["close"] = true, ["no thanks"] = true, ["no, thanks"] = true,
+}
+local CloseNames = { ["x"] = true, ["close"] = true, ["closebutton"] = true }
+local ForbiddenWords = { "buy", "upgrade", "purchase", "robux" }
+
+local function CleanText(obj)
+	if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then return "" end
+	local text = string.gsub(obj.Text, "<[^>]->", "")
+	text = string.gsub(string.lower(text), "^%s+", "")
+	return (string.gsub(text, "%s+$", ""))
+end
+
+local function IsOnScreen(obj)
+	local node = obj
+	while node do
+		if node:IsA("GuiObject") and not node.Visible then return false end
+		if node:IsA("LayerCollector") then
+			if not node.Enabled then return false end
+			break
+		end
+		node = node.Parent
+	end
+	if not node then return false end
+
+	local camera = workspace.CurrentCamera
+	if not camera then return false end
+
+	local size = obj.AbsoluteSize
+	local center = obj.AbsolutePosition + size / 2
+	local y = center.Y + GuiService:GetGuiInset().Y
+	local view = camera.ViewportSize
+
+	return size.X > 4 and size.Y > 4
+		and center.X >= 0 and center.X <= view.X
+		and y >= 0 and y <= view.Y
+end
+
+local function IsForbidden(button)
+	local objects = button:GetDescendants()
+	table.insert(objects, button)
+
+	for _, obj in ipairs(objects) do
+		local text = CleanText(obj)
+		for _, word in ipairs(ForbiddenWords) do
+			if string.find(text, word, 1, true) then return true end
+		end
+	end
+
+	return false
+end
+
+local function GetCloseButton(obj)
+	local button = obj
+	while button and not button:IsA("GuiButton") and not button:IsA("LayerCollector") do
+		button = button.Parent
+	end
+
+	if not (button and button:IsA("GuiButton")) then
+		button = obj:FindFirstChildWhichIsA("GuiButton", true)
+	end
+
+	if not button or IsForbidden(button) then return nil end
+	return button
+end
+
+local function FindCloseButtons(playerGui)
+	local found, seen = {}, {}
+
+	for _, obj in ipairs(playerGui:GetDescendants()) do
+		if obj:IsA("GuiObject") then
+			local text = CleanText(obj)
+			local byName = obj:IsA("GuiButton") and CloseNames[string.lower(obj.Name)] == true
+
+			if (CloseTexts[text] or byName) and IsOnScreen(obj) then
+				local button = GetCloseButton(obj)
+				if button and not seen[button] and IsOnScreen(button) then
+					seen[button] = true
+					table.insert(found, {
+						button = button,
+						-- klik mouse hanya untuk tombol X, bukan teks yang dekat tombol BUY
+						isMark = not string.find(text, "thanks", 1, true),
+					})
+				end
+			end
+		end
+	end
+
+	return found
+end
+
+local function FireButton(button)
+	if type(firesignal) ~= "function" then return end
+	pcall(firesignal, button.MouseButton1Down)
+	pcall(firesignal, button.MouseButton1Click)
+	pcall(firesignal, button.Activated)
+	pcall(firesignal, button.MouseButton1Up)
+end
+
+local function ClickCloseMark(playerGui, button)
+	local center = button.AbsolutePosition + button.AbsoluteSize / 2
+
+	-- pastikan yang paling atas di titik itu memang tombol ini
+	local topButton
+	for _, obj in ipairs(playerGui:GetGuiObjectsAtPosition(center.X, center.Y)) do
+		if obj:IsA("GuiButton") then
+			topButton = obj
+			break
+		end
+	end
+	if not topButton or (topButton ~= button and not button:IsAncestorOf(topButton)) then return end
+
+	local y = center.Y + GuiService:GetGuiInset().Y
+	pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(center.X, y, 0, true, game, 1)
+		task.wait(0.05)
+		VirtualInputManager:SendMouseButtonEvent(center.X, y, 0, false, game, 1)
+	end)
+end
+
+-- Cadangan terakhir: sembunyikan panel popup (bukan lapisan seukuran layar)
+local function HidePopup(button)
+	local camera = workspace.CurrentCamera
+	local panel = button.Parent
+
+	while camera and panel and panel:IsA("GuiObject") do
+		local size = panel.AbsoluteSize
+
+		if size.X >= 200 and size.Y >= 100 then
+			local view = camera.ViewportSize
+			if size.X * size.Y < view.X * view.Y * 0.7 then
+				panel.Visible = false
+			end
+			return
+		end
+
+		panel = panel.Parent
+	end
+end
+
+local function IsFarming()
+	return AutoFishEnabled or AutoTrainingEnabled
+end
+
+local function CanClose()
+	return ScriptRunning and AutoCloseEnabled and IsFarming()
+end
+
+local function CloseAllPopups()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	if not playerGui then return end
+
+	local found = FindCloseButtons(playerGui)
+	if #found == 0 then return end
+
+	-- 1) tekan lewat sinyal tombol
+	for _, entry in ipairs(found) do
+		if CanClose() and IsOnScreen(entry.button) then
+			FireButton(entry.button)
+			task.wait(0.3)
+		end
+	end
+
+	-- 2) klik tombol X yang masih terbuka
+	for _, entry in ipairs(found) do
+		if CanClose() and entry.isMark and IsOnScreen(entry.button) then
+			ClickCloseMark(playerGui, entry.button)
+			task.wait(0.3)
+		end
+	end
+
+	-- 3) sembunyikan yang tetap bertahan
+	task.wait(0.8)
+	for _, entry in ipairs(found) do
+		if CanClose() and IsOnScreen(entry.button) then
+			HidePopup(entry.button)
+		end
+	end
+end
+
+task.spawn(function()
+	while ScriptRunning do
+		if CanClose() then
+			local ok, err = pcall(CloseAllPopups)
+			if not ok then
+				warn("[AutoClosePopup] " .. tostring(err))
+			end
+		end
+		task.wait(0.5)
 	end
 end)
 
@@ -885,6 +1141,14 @@ AutoFishToggle = MainLeft:Toggle({
 	end,
 }, "AutoFish")
 
+MainLeft:Toggle({
+	Name = "Auto Close Popup",
+	Default = true,
+	Callback = function(state)
+		AutoCloseEnabled = state
+	end,
+}, "AutoClosePopup")
+
 MainLeft:Button({
 	Name = "TP to LaunchLedge",
 	Callback = function()
@@ -1084,6 +1348,7 @@ Window.onUnloaded(function()
 	AutoTrainingEnabled = false
 	AutoFishEnabled = false
 	AutoEquipEnabled = false
+	ScriptRunning = false
 	FishToken += 1
 	EquipToken += 1
 	FishingConnection:Disconnect()
