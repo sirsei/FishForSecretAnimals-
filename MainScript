@@ -46,6 +46,11 @@ local LastRating = "-"
 
 local AutoCloseEnabled = true
 
+-- Jeda Auto Fish (detik); naikkan kalau lemparan sering gagal
+local CardCloseDelay = 0.15 -- sebelum menutup kartu "tap to continue"
+local RecastDelay = 0.4 -- sebelum melempar ulang
+local StepOutDelay = 0.2 -- lama berada di luar zona cast
+
 local AutoUpgradeEnabled = false
 local UpgradeToken = 0
 
@@ -58,6 +63,9 @@ local AutoFishToggle
 local AutoGhostEnabled = false
 local AutoGhostToggle
 local ScriptRunning = true
+local AutoSailEnabled = false
+local SailToken = 0
+local AutoSailToggle
 
 local function FindRemoteByName(targetName)
 	for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
@@ -181,6 +189,35 @@ pcall(function()
 	GameConfig = require(ReplicatedStorage.Shared.Config)
 end)
 
+-- Module Cast milik game (dipakai untuk status lemparan, goFish, dan rideFish)
+local CastModule
+
+local function GetCastModule()
+	if CastModule then return CastModule end
+
+	local roots = {
+		LocalPlayer:FindFirstChild("PlayerScripts"),
+		ReplicatedStorage,
+		game:GetService("ReplicatedFirst"),
+		LocalPlayer:FindFirstChild("PlayerGui"),
+	}
+
+	for _, root in pairs(roots) do
+		for _, obj in ipairs(root:GetDescendants()) do
+			if obj.Name == "Cast" and obj:IsA("ModuleScript") and obj.Parent:FindFirstChild("Net") then
+				local ok, result = pcall(require, obj)
+				-- SU hanya terisi pada salinan module yang sedang dipakai game
+				if ok and type(result) == "table" and result.SU and type(result.rideFish) == "function" then
+					CastModule = result
+					return result
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
 local function GetLedgeTarget()
 	local map = workspace:FindFirstChild("Map")
 	local spawnFolder = map and map:FindFirstChild("Spawn")
@@ -248,6 +285,8 @@ local function IsFrameVisible(name)
 end
 
 local function IsCasting()
+	if CastModule and CastModule.busy() then return true end
+
 	local character = LocalPlayer.Character
 	if character and character:GetAttribute("Casting") then return true end
 
@@ -274,26 +313,111 @@ local function StartAutoFish()
 			else
 				idleSince = idleSince or os.clock()
 
-				if os.clock() - idleSince >= 1 then
-					StepOutOfCastZone()
-					task.wait(0.4)
+				if os.clock() - idleSince >= RecastDelay then
+					local cast = GetCastModule()
+					local moved = false
 
-					if active() and not IsCasting() then
-						TeleportToLedge()
+					-- fungsi game: pindah ke garis lempar dan langsung siap melempar
+					if cast and type(cast.goFish) == "function" then
+						local ok, result = pcall(cast.goFish)
+						moved = ok and result == true
+					end
 
-						local started = os.clock()
-						while active() and not IsCasting() and os.clock() - started < 4 do
-							task.wait(0.1)
+					-- cadangan: keluar lalu masuk lagi ke zona lempar
+					if not moved then
+						StepOutOfCastZone()
+						task.wait(StepOutDelay)
+						if active() and not IsCasting() then
+							TeleportToLedge()
 						end
+					end
+
+					local started = os.clock()
+					while active() and not IsCasting() and os.clock() - started < 4 do
+						task.wait(0.1)
 					end
 
 					idleSince = nil
 				end
 			end
 
+			task.wait(0.1)
+		end
+	end)
+end
+
+-- rideFish menjalankan kode game dari thread ini, jadi identitasnya disamakan
+-- dengan LocalScript game (2) supaya require di dalamnya tidak error
+local function CallAsGame(fn)
+	local setIdentity = setthreadidentity or setidentity or set_thread_identity
+	local ok, result = false, nil
+
+	task.spawn(function()
+		if type(setIdentity) == "function" then
+			pcall(setIdentity, 2)
+		end
+		ok, result = pcall(fn)
+	end)
+
+	return ok, result
+end
+
+-- Auto Fish di laut: melempar dari tempatmu berada, karakter tidak dipindahkan
+local function StartAutoSail()
+	SailToken += 1
+	local token = SailToken
+
+	local function active()
+		return AutoSailEnabled and token == SailToken
+	end
+
+	task.spawn(function()
+		local fails = 0
+
+		while active() do
+			local cast = GetCastModule()
+
+			if cast and not cast.busy() then
+				task.wait(RecastDelay)
+
+				if active() and not cast.busy() then
+					local started = os.clock()
+					local ok, accepted = CallAsGame(cast.rideFish)
+
+					if not ok then
+						warn("[AutoSail] " .. tostring(accepted))
+					end
+
+					while active() and cast.busy() do
+						task.wait(0.2)
+					end
+
+					-- selesai terlalu cepat = ditolak server (misalnya belum berlayar)
+					if not ok or not accepted or os.clock() - started < 2.5 then
+						fails += 1
+						local resumeAt = os.clock() + math.min(3 * fails, 15)
+						while active() and os.clock() < resumeAt do
+							task.wait(0.2)
+						end
+					else
+						fails = 0
+					end
+				end
+			end
+
 			task.wait(0.2)
 		end
 	end)
+end
+
+local function StopAutoSail()
+	if AutoSailEnabled then
+		AutoSailEnabled = false
+		SailToken += 1
+		pcall(function()
+			AutoSailToggle:UpdateState(false)
+		end)
+	end
 end
 
 -- Game menerima Space atau klik sebagai "tap" saat aim, slot, dan kartu hasil.
@@ -331,9 +455,14 @@ end
 local function Tap()
 	LastTap = os.clock()
 
-	pcall(function()
-		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
-	end)
+	-- saat berlayar cukup klik, karena Space bisa membuatmu lompat dari kapal
+	local useSpace = not AutoSailEnabled
+
+	if useSpace then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+		end)
+	end
 
 	local x, y
 	pcall(function()
@@ -344,9 +473,11 @@ local function Tap()
 	end)
 
 	task.delay(0.05, function()
-		pcall(function()
-			VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
-		end)
+		if useSpace then
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+			end)
+		end
 		if x then
 			pcall(function()
 				VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
@@ -404,7 +535,7 @@ local FishingConnection = RunService.Heartbeat:Connect(function()
 		LastMarkerY = math.huge
 	end
 
-	if not AutoFishEnabled then return end
+	if not (AutoFishEnabled or AutoSailEnabled) then return end
 
 	-- 2) Stop slot Secret Cast
 	local slots = gui:FindFirstChild("Slots")
@@ -418,12 +549,38 @@ local FishingConnection = RunService.Heartbeat:Connect(function()
 	local reveal = gui:FindFirstChild("Reveal")
 	if reveal and reveal.Visible and IsContinueShown(reveal) then
 		CardSince = CardSince or now
-		if now - CardSince > 1 and now - LastTap > 0.8 then
+		if now - CardSince > CardCloseDelay and now - LastTap > 0.3 then
 			Tap()
 		end
 	else
 		CardSince = nil
 	end
+end)
+
+-- ===================== CATAT ERROR CAST =====================
+
+-- Game menulis detail error lemparan ke console dengan awalan [Cast]
+local CastErrorConnection = game:GetService("LogService").MessageOut:Connect(function(message, messageType)
+	if messageType ~= Enum.MessageType.MessageWarning then return end
+	if string.sub(message, 1, 6) ~= "[Cast]" then return end
+
+	local wasSailing = AutoSailEnabled
+
+	task.defer(function()
+		-- hentikan auto laut supaya error tidak berulang terus
+		if wasSailing then
+			StopAutoSail()
+		end
+
+		local copied = type(setclipboard) == "function" and pcall(setclipboard, message)
+
+		Window:Notify({
+			Title = "Error Cast",
+			Description = copied and "Detail error sudah disalin ke clipboard."
+				or "Tekan F9 dan salin baris yang diawali [Cast].",
+			Lifetime = 8
+		})
+	end)
 end)
 
 -- ===================== TRAINING =====================
@@ -811,6 +968,7 @@ end
 -- Matikan auto yang bergantung posisi supaya karakter tidak ditarik balik
 local function StopPositionAutos()
 	StopAutoGhost()
+	StopAutoSail()
 
 	if AutoFishEnabled then
 		AutoFishEnabled = false
@@ -895,7 +1053,7 @@ end
 -- Hanya saat Auto Fish aktif, supaya hewan tetap bisa dipegang saat bermain manual
 task.spawn(function()
 	while ScriptRunning do
-		if AutoFishEnabled or AutoGhostEnabled then
+		if AutoFishEnabled or AutoSailEnabled or AutoGhostEnabled then
 			pcall(StoreCarriedBeast)
 		end
 		task.wait(0.5)
@@ -1081,7 +1239,7 @@ local function HidePopup(button)
 end
 
 local function IsFarming()
-	return AutoFishEnabled or AutoTrainingEnabled or AutoGhostEnabled
+	return AutoFishEnabled or AutoSailEnabled or AutoTrainingEnabled or AutoGhostEnabled
 end
 
 local function CanClose()
@@ -1132,19 +1290,117 @@ task.spawn(function()
 	end
 end)
 
+-- ===================== STOP TRAINING =====================
+
+local StopTrainingToken = 0
+local StopRemoteNames = { "StopTraining", "EndTraining" }
+local StopButtonWords = { ["stop"] = true, ["exit"] = true, ["leave"] = true, ["stop training"] = true }
+
+local function IsTraining()
+	local character = LocalPlayer.Character
+	return character ~= nil and character:GetAttribute("Training") == true
+end
+
+local function FireStopRemotes()
+	for _, name in ipairs(StopRemoteNames) do
+		local remote = FindRemoteByName(name)
+		if remote then
+			task.spawn(pcall, function()
+				if remote:IsA("RemoteEvent") then
+					remote:FireServer()
+				elseif remote:IsA("RemoteFunction") then
+					remote:InvokeServer()
+				else
+					remote:Fire()
+				end
+			end)
+		end
+	end
+end
+
+local function PressStopButton()
+	local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+	local trainingGui = playerGui and playerGui:FindFirstChild("TrainingGui")
+	if not trainingGui then return end
+
+	for _, obj in ipairs(trainingGui:GetDescendants()) do
+		if obj:IsA("GuiButton") and IsOnScreen(obj) and not IsForbidden(obj)
+			and (StopButtonWords[string.lower(obj.Name)] or StopButtonWords[CleanText(obj)]) then
+			ClickGuiButton(obj)
+		end
+	end
+end
+
+local function JumpOff()
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid.Jump = true
+		humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+	end
+end
+
+-- Hanya menjauh kalau karakter masih berada di dekat PullUpBar
+local function MoveAwayFromBar()
+	local character = LocalPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local barCF = GetTargetCFrame(GetTrainingTarget())
+	if not root or not barCF then return end
+	if (root.Position - barCF.Position).Magnitude > 12 then return end
+
+	MoveCharacter(root.CFrame + Vector3.new(0, 2, 0) - root.CFrame.LookVector * 10)
+end
+
+local function StopTraining()
+	StopTrainingToken += 1
+	local token = StopTrainingToken
+
+	local function active()
+		return ScriptRunning and not AutoTrainingEnabled and token == StopTrainingToken
+	end
+
+	task.spawn(function()
+		local started = os.clock()
+		local attempts = 0
+
+		-- dipantau 3 detik, karena StartTraining yang terlanjur terkirim bisa masuk belakangan
+		while active() and os.clock() - started < 3 do
+			if IsTraining() then
+				attempts += 1
+				FireStopRemotes()
+				PressStopButton()
+				JumpOff()
+				if attempts >= 2 then
+					MoveAwayFromBar()
+				end
+			end
+			task.wait(0.25)
+		end
+
+		if active() and IsTraining() then
+			Window:Notify({
+				Title = "Auto Training",
+				Description = "Karakter belum berhenti training. Coba lompat manual.",
+				Lifetime = 5
+			})
+		end
+	end)
+end
+
 -- ===================== TEMA =====================
 
 local function rgb(r, g, b)
 	return Color3.fromRGB(r, g, b)
 end
 
-local ThemeNames = { "Ocean Abyss", "Sakura Bloom", "Neon Cyber", "Sunset Lava", "Royal Galaxy" }
+local ThemeNames = { "iOS", "Sakura Bloom", "Neon Cyber", "Dark Glow BnW", "Royal Galaxy", "Black Luxury" }
 
 local Themes = {
-	["Ocean Abyss"] = {
-		bg1 = rgb(8, 52, 82), bg2 = rgb(6, 28, 50), bg3 = rgb(3, 12, 26),
-		accent = rgb(0, 214, 255), accent2 = rgb(64, 255, 196),
-		text = rgb(225, 246, 255), muted = rgb(74, 104, 124),
+	["iOS"] = {
+		bg1 = rgb(44, 44, 46), bg2 = rgb(28, 28, 30), bg3 = rgb(0, 0, 0),
+		accent = rgb(10, 132, 255), accent2 = rgb(100, 210, 255),
+		text = rgb(255, 255, 255), muted = rgb(72, 72, 74),
+		toggle = rgb(48, 209, 88), -- hijau toggle khas iOS
 	},
 	["Sakura Bloom"] = {
 		bg1 = rgb(90, 34, 68), bg2 = rgb(52, 20, 42), bg3 = rgb(26, 10, 24),
@@ -1156,10 +1412,16 @@ local Themes = {
 		accent = rgb(0, 255, 238), accent2 = rgb(255, 46, 196),
 		text = rgb(235, 240, 255), muted = rgb(84, 76, 120),
 	},
-	["Sunset Lava"] = {
-		bg1 = rgb(104, 40, 8), bg2 = rgb(56, 16, 12), bg3 = rgb(22, 6, 8),
-		accent = rgb(255, 122, 36), accent2 = rgb(255, 216, 82),
-		text = rgb(255, 240, 228), muted = rgb(122, 88, 74),
+	["Dark Glow BnW"] = {
+		bg1 = rgb(34, 34, 34), bg2 = rgb(12, 12, 12), bg3 = rgb(0, 0, 0),
+		accent = rgb(255, 255, 255), accent2 = rgb(150, 150, 150),
+		text = rgb(240, 240, 240), muted = rgb(50, 50, 50),
+		toggle = rgb(145, 145, 145), -- abu-abu supaya kepala toggle putih tetap terlihat
+	},
+	["Black Luxury"] = {
+		bg1 = rgb(34, 30, 22), bg2 = rgb(13, 12, 11), bg3 = rgb(2, 2, 2),
+		accent = rgb(212, 175, 55), accent2 = rgb(244, 226, 170),
+		text = rgb(246, 241, 230), muted = rgb(74, 68, 54),
 	},
 	["Royal Galaxy"] = {
 		bg1 = rgb(60, 28, 108), bg2 = rgb(24, 16, 60), bg3 = rgb(8, 6, 24),
@@ -1286,7 +1548,7 @@ local function StyleObject(obj)
 				-- warna toggle mengikuti posisi tombol: redup = mati, terang = nyala
 				local function paintToggle()
 					local alpha = math.clamp((head.Position.X.Scale - 0.5) * 2, 0, 1)
-					obj.ImageColor3 = CurrentTheme.muted:Lerp(CurrentTheme.accent, alpha)
+					obj.ImageColor3 = CurrentTheme.muted:Lerp(CurrentTheme.toggle or CurrentTheme.accent, alpha)
 				end
 				head:GetPropertyChangedSignal("Position"):Connect(paintToggle)
 				paint(paintToggle)
@@ -1377,13 +1639,14 @@ MainLeft:Header({
 })
 
 AutoFishToggle = MainLeft:Toggle({
-	Name = "Auto Fish",
+	Name = "Auto Fish (Darat)",
 	Default = false,
 	Callback = function(state)
 		AutoFishEnabled = state
 
 		if state then
 			StopAutoGhost()
+			StopAutoSail()
 
 			-- training memblokir cast, jadi dimatikan dulu
 			if AutoTrainingEnabled then
@@ -1409,6 +1672,44 @@ AutoFishToggle = MainLeft:Toggle({
 		})
 	end,
 }, "AutoFish")
+
+AutoSailToggle = MainLeft:Toggle({
+	Name = "Auto Fish (On Water)",
+	Default = false,
+	Callback = function(state)
+		local description = "Auto Fish (On Water) dimatikan."
+
+		if state then
+			if not GetCastModule() then
+				description = "Module Cast tidak bisa diakses oleh executor ini."
+				task.defer(function()
+					pcall(function()
+						AutoSailToggle:UpdateState(false)
+					end)
+				end)
+			else
+				-- auto lain memindahkan karakter, jadi dimatikan dulu
+				StopPositionAutos()
+				AutoSailEnabled = true
+				StartAutoSail()
+				description = "Aktif. Pastikan sudah ambil pet di kiri sebelah LaunchLedge."
+			end
+		else
+			AutoSailEnabled = false
+			SailToken += 1
+		end
+
+		Window:Notify({
+			Title = "Auto Fish (On Water)",
+			Description = description,
+			Lifetime = 3
+		})
+	end,
+}, "AutoSail")
+
+MainLeft:SubLabel({
+	Text = "Sebelum mengaktifkan Auto Fish (On Water), ambil dulu pet di kiri sebelah LaunchLedge."
+})
 
 MainLeft:Toggle({
 	Name = "Auto Close Popup",
@@ -1477,7 +1778,9 @@ AutoTrainingToggle = MainLeft:Toggle({
 	Callback = function(state)
 		AutoTrainingEnabled = state
 		if state then
+			StopTrainingToken += 1
 			StopAutoGhost()
+			StopAutoSail()
 
 			if AutoFishEnabled then
 				AutoFishEnabled = false
@@ -1496,6 +1799,7 @@ AutoTrainingToggle = MainLeft:Toggle({
 				})
 			end)
 		else
+			StopTraining()
 			Window:Notify({
 				Title = "Auto Training",
 				Description = "Auto Training dimatikan.",
@@ -1675,6 +1979,8 @@ MiscRight:Dropdown({
 Window.onUnloaded(function()
 	AutoTrainingEnabled = false
 	AutoFishEnabled = false
+	AutoSailEnabled = false
+	SailToken += 1
 	AutoEquipEnabled = false
 	AutoUpgradeEnabled = false
 	UpgradeToken += 1
@@ -1684,6 +1990,7 @@ Window.onUnloaded(function()
 	FishToken += 1
 	EquipToken += 1
 	FishingConnection:Disconnect()
+	CastErrorConnection:Disconnect()
 	AntiIdleConnection:Disconnect()
 	for _, connection in ipairs(PopupConnections) do
 		connection:Disconnect()
